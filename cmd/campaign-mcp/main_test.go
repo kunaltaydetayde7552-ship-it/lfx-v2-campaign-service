@@ -110,13 +110,27 @@ func TestNewServerListsTheAllowlistWithAnnotations(t *testing.T) {
 		names = append(names, tool.Name)
 		require.NotNil(t, tool.Annotations, tool.Name)
 		require.NotNil(t, tool.InputSchema, tool.Name)
-		if tool.Name == "attach_audience_lists" {
-			assert.False(t, tool.Annotations.ReadOnlyHint, tool.Name)
-			require.NotNil(t, tool.Annotations.DestructiveHint)
+		switch tool.Name {
+		case "attach_audience_lists":
 			// Destructive: the attach's new audience row replaces the brief's current one.
-			assert.True(t, *tool.Annotations.DestructiveHint)
-			assert.True(t, tool.Annotations.IdempotentHint)
-		} else {
+			assert.False(t, tool.Annotations.ReadOnlyHint, tool.Name)
+			require.NotNil(t, tool.Annotations.DestructiveHint, tool.Name)
+			assert.True(t, *tool.Annotations.DestructiveHint, tool.Name)
+			assert.True(t, tool.Annotations.IdempotentHint, tool.Name)
+		case "resolve_email_configuration", "validate_email_configuration":
+			// They write only the configuration row.
+			assert.False(t, tool.Annotations.ReadOnlyHint, tool.Name)
+			require.NotNil(t, tool.Annotations.DestructiveHint, tool.Name)
+			assert.False(t, *tool.Annotations.DestructiveHint, tool.Name)
+			assert.True(t, tool.Annotations.IdempotentHint, tool.Name)
+		case "approve_email_configuration", "stage_email_draft":
+			// Writes that must not be retried blindly: one approval, one draft. Stage also
+			// replaces the brief's audience, as attach does.
+			assert.False(t, tool.Annotations.ReadOnlyHint, tool.Name)
+			require.NotNil(t, tool.Annotations.DestructiveHint, tool.Name)
+			assert.Equal(t, tool.Name == "stage_email_draft", *tool.Annotations.DestructiveHint, tool.Name)
+			assert.False(t, tool.Annotations.IdempotentHint, tool.Name)
+		default:
 			assert.True(t, tool.Annotations.ReadOnlyHint, tool.Name)
 		}
 	}

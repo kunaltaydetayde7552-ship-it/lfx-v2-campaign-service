@@ -2967,3 +2967,263 @@ func BuildGetWizardSessionPayload(lfxV2CampaignServiceBriefsGetWizardSessionProj
 
 	return v, nil
 }
+
+// BuildGetEmailConfigurationPayload builds the payload for the
+// lfx-v2-campaign-service-briefs get-email-configuration endpoint from CLI
+// flags.
+func BuildGetEmailConfigurationPayload(lfxV2CampaignServiceBriefsGetEmailConfigurationProjectID *string, lfxV2CampaignServiceBriefsGetEmailConfigurationBriefID *string, lfxV2CampaignServiceBriefsGetEmailConfigurationBearerToken *string) (*lfxv2campaignservicebriefs.GetEmailConfigurationPayload, error) {
+	var err error
+	var projectID string
+	{
+		if lfxV2CampaignServiceBriefsGetEmailConfigurationProjectID == nil {
+			return nil, fmt.Errorf("missing required flag --project-id")
+		}
+		projectID = *lfxV2CampaignServiceBriefsGetEmailConfigurationProjectID
+	}
+	var briefID string
+	{
+		if lfxV2CampaignServiceBriefsGetEmailConfigurationBriefID == nil {
+			return nil, fmt.Errorf("missing required flag --brief-id")
+		}
+		briefID = *lfxV2CampaignServiceBriefsGetEmailConfigurationBriefID
+		err = goa.MergeErrors(err, goa.ValidateFormat("brief_id", briefID, goa.FormatUUID))
+		if err != nil {
+			return nil, err
+		}
+	}
+	var bearerToken *string
+	{
+		if lfxV2CampaignServiceBriefsGetEmailConfigurationBearerToken != nil {
+			bearerToken = lfxV2CampaignServiceBriefsGetEmailConfigurationBearerToken
+		}
+	}
+	v := &lfxv2campaignservicebriefs.GetEmailConfigurationPayload{}
+	v.ProjectID = projectID
+	v.BriefID = briefID
+	v.BearerToken = bearerToken
+
+	return v, nil
+}
+
+// BuildResolveEmailConfigurationPayload builds the payload for the
+// lfx-v2-campaign-service-briefs resolve-email-configuration endpoint from CLI
+// flags.
+func BuildResolveEmailConfigurationPayload(lfxV2CampaignServiceBriefsResolveEmailConfigurationBody *string, lfxV2CampaignServiceBriefsResolveEmailConfigurationProjectID *string, lfxV2CampaignServiceBriefsResolveEmailConfigurationBriefID *string, lfxV2CampaignServiceBriefsResolveEmailConfigurationBearerToken *string) (*lfxv2campaignservicebriefs.ResolveEmailConfigurationPayload, error) {
+	var err error
+	var body ResolveEmailConfigurationRequestBody
+	{
+		if lfxV2CampaignServiceBriefsResolveEmailConfigurationBody == nil {
+			return nil, fmt.Errorf("missing required flag --body")
+		}
+		err = json.Unmarshal([]byte(*lfxV2CampaignServiceBriefsResolveEmailConfigurationBody), &body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid JSON for body, \nerror: %s, \nexample of valid JSON:\n%s", err, "'{\n      \"audience\": {\n         \"extra_exclusions_confirmed\": true,\n         \"extra_suppression_list_ids\": [\n            \"Ut dolor nihil optio cum minima.\",\n            \"Ut vitae asperiores atque aut qui corrupti.\",\n            \"Deserunt ipsum sed et aliquid aut doloribus.\"\n         ],\n         \"include_list_ids\": [\n            \"Earum illum alias.\",\n            \"Magni ea porro impedit.\",\n            \"Ea omnis itaque saepe numquam ipsum.\"\n         ],\n         \"include_list_names\": [\n            \"Eligendi voluptatem.\",\n            \"Doloremque et perferendis iusto saepe dolorem.\",\n            \"A aliquam.\"\n         ],\n         \"kind\": \"subscribers\",\n         \"newsletter_brand\": \"Aut accusamus ex neque.\",\n         \"registrants_edition\": \"Asperiores ut et et qui non eius.\",\n         \"suppress_current_registrants\": false\n      },\n      \"clear\": [\n         \"sender.reply_to\",\n         \"copy.preview_text\",\n         \"sender.reply_to\"\n      ],\n      \"copy\": {\n         \"body_html\": \"v8c\",\n         \"preview_text\": \"hjf\",\n         \"subject\": \"afo\"\n      },\n      \"footer\": {\n         \"sent_by_org\": \"ohn\"\n      },\n      \"instruction\": \"0qo\",\n      \"schedule\": {\n         \"send_at\": \"1997-10-02T21:05:58Z\",\n         \"timezone\": \"ut2\"\n      },\n      \"sender\": {\n         \"from_name\": \"7v7\",\n         \"reply_to\": \"theron_ortiz@wuckert.name\"\n      },\n      \"template\": {\n         \"source_email_id\": \"Optio velit.\"\n      }\n   }'")
+		}
+	}
+	var projectID string
+	{
+		if lfxV2CampaignServiceBriefsResolveEmailConfigurationProjectID == nil {
+			return nil, fmt.Errorf("missing required flag --project-id")
+		}
+		projectID = *lfxV2CampaignServiceBriefsResolveEmailConfigurationProjectID
+	}
+	var briefID string
+	{
+		if lfxV2CampaignServiceBriefsResolveEmailConfigurationBriefID == nil {
+			return nil, fmt.Errorf("missing required flag --brief-id")
+		}
+		briefID = *lfxV2CampaignServiceBriefsResolveEmailConfigurationBriefID
+		err = goa.MergeErrors(err, goa.ValidateFormat("brief_id", briefID, goa.FormatUUID))
+		if err != nil {
+			return nil, err
+		}
+	}
+	var bearerToken *string
+	{
+		if lfxV2CampaignServiceBriefsResolveEmailConfigurationBearerToken != nil {
+			bearerToken = lfxV2CampaignServiceBriefsResolveEmailConfigurationBearerToken
+		}
+	}
+	v := &lfxv2campaignservicebriefs.EmailConfigurationInput{
+		Instruction: body.Instruction,
+	}
+	if body.Sender != nil {
+		v.Sender = marshalEmailConfigSenderInputRequestBodyToLfxv2campaignservicebriefsEmailConfigSenderInput(body.Sender)
+	}
+	if body.Copy != nil {
+		v.Copy = marshalEmailConfigCopyInputRequestBodyToLfxv2campaignservicebriefsEmailConfigCopyInput(body.Copy)
+	}
+	if body.Audience != nil {
+		v.Audience = marshalEmailConfigAudienceInputRequestBodyToLfxv2campaignservicebriefsEmailConfigAudienceInput(body.Audience)
+	}
+	if body.Footer != nil {
+		v.Footer = marshalEmailConfigFooterInputRequestBodyToLfxv2campaignservicebriefsEmailConfigFooterInput(body.Footer)
+	}
+	if body.Schedule != nil {
+		v.Schedule = marshalEmailConfigScheduleInputRequestBodyToLfxv2campaignservicebriefsEmailConfigScheduleInput(body.Schedule)
+	}
+	if body.Template != nil {
+		v.Template = marshalEmailConfigTemplateInputRequestBodyToLfxv2campaignservicebriefsEmailConfigTemplateInput(body.Template)
+	}
+	if body.Clear != nil {
+		v.Clear = make([]string, len(body.Clear))
+		for i, val := range body.Clear {
+			v.Clear[i] = val
+		}
+	}
+	res := &lfxv2campaignservicebriefs.ResolveEmailConfigurationPayload{
+		Input: v,
+	}
+	res.ProjectID = projectID
+	res.BriefID = briefID
+	res.BearerToken = bearerToken
+
+	return res, nil
+}
+
+// BuildValidateEmailConfigurationPayload builds the payload for the
+// lfx-v2-campaign-service-briefs validate-email-configuration endpoint from
+// CLI flags.
+func BuildValidateEmailConfigurationPayload(lfxV2CampaignServiceBriefsValidateEmailConfigurationProjectID *string, lfxV2CampaignServiceBriefsValidateEmailConfigurationBriefID *string, lfxV2CampaignServiceBriefsValidateEmailConfigurationBearerToken *string) (*lfxv2campaignservicebriefs.ValidateEmailConfigurationPayload, error) {
+	var err error
+	var projectID string
+	{
+		if lfxV2CampaignServiceBriefsValidateEmailConfigurationProjectID == nil {
+			return nil, fmt.Errorf("missing required flag --project-id")
+		}
+		projectID = *lfxV2CampaignServiceBriefsValidateEmailConfigurationProjectID
+	}
+	var briefID string
+	{
+		if lfxV2CampaignServiceBriefsValidateEmailConfigurationBriefID == nil {
+			return nil, fmt.Errorf("missing required flag --brief-id")
+		}
+		briefID = *lfxV2CampaignServiceBriefsValidateEmailConfigurationBriefID
+		err = goa.MergeErrors(err, goa.ValidateFormat("brief_id", briefID, goa.FormatUUID))
+		if err != nil {
+			return nil, err
+		}
+	}
+	var bearerToken *string
+	{
+		if lfxV2CampaignServiceBriefsValidateEmailConfigurationBearerToken != nil {
+			bearerToken = lfxV2CampaignServiceBriefsValidateEmailConfigurationBearerToken
+		}
+	}
+	v := &lfxv2campaignservicebriefs.ValidateEmailConfigurationPayload{}
+	v.ProjectID = projectID
+	v.BriefID = briefID
+	v.BearerToken = bearerToken
+
+	return v, nil
+}
+
+// BuildApproveEmailConfigurationPayload builds the payload for the
+// lfx-v2-campaign-service-briefs approve-email-configuration endpoint from CLI
+// flags.
+func BuildApproveEmailConfigurationPayload(lfxV2CampaignServiceBriefsApproveEmailConfigurationBody *string, lfxV2CampaignServiceBriefsApproveEmailConfigurationProjectID *string, lfxV2CampaignServiceBriefsApproveEmailConfigurationBriefID *string, lfxV2CampaignServiceBriefsApproveEmailConfigurationBearerToken *string) (*lfxv2campaignservicebriefs.ApproveEmailConfigurationPayload, error) {
+	var err error
+	var body ApproveEmailConfigurationRequestBody
+	{
+		if lfxV2CampaignServiceBriefsApproveEmailConfigurationBody == nil {
+			return nil, fmt.Errorf("missing required flag --body")
+		}
+		err = json.Unmarshal([]byte(*lfxV2CampaignServiceBriefsApproveEmailConfigurationBody), &body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid JSON for body, \nerror: %s, \nexample of valid JSON:\n%s", err, "'{\n      \"config_version\": 6665168694968495683\n   }'")
+		}
+		if body.ConfigVersion < 1 {
+			err = goa.MergeErrors(err, goa.InvalidRangeError("body.config_version", body.ConfigVersion, 1, true))
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	var projectID string
+	{
+		if lfxV2CampaignServiceBriefsApproveEmailConfigurationProjectID == nil {
+			return nil, fmt.Errorf("missing required flag --project-id")
+		}
+		projectID = *lfxV2CampaignServiceBriefsApproveEmailConfigurationProjectID
+	}
+	var briefID string
+	{
+		if lfxV2CampaignServiceBriefsApproveEmailConfigurationBriefID == nil {
+			return nil, fmt.Errorf("missing required flag --brief-id")
+		}
+		briefID = *lfxV2CampaignServiceBriefsApproveEmailConfigurationBriefID
+		err = goa.MergeErrors(err, goa.ValidateFormat("brief_id", briefID, goa.FormatUUID))
+		if err != nil {
+			return nil, err
+		}
+	}
+	var bearerToken *string
+	{
+		if lfxV2CampaignServiceBriefsApproveEmailConfigurationBearerToken != nil {
+			bearerToken = lfxV2CampaignServiceBriefsApproveEmailConfigurationBearerToken
+		}
+	}
+	v := &lfxv2campaignservicebriefs.ApproveEmailConfigurationPayload{
+		ConfigVersion: body.ConfigVersion,
+	}
+	v.ProjectID = projectID
+	v.BriefID = briefID
+	v.BearerToken = bearerToken
+
+	return v, nil
+}
+
+// BuildStageEmailConfigurationPayload builds the payload for the
+// lfx-v2-campaign-service-briefs stage-email-configuration endpoint from CLI
+// flags.
+func BuildStageEmailConfigurationPayload(lfxV2CampaignServiceBriefsStageEmailConfigurationBody *string, lfxV2CampaignServiceBriefsStageEmailConfigurationProjectID *string, lfxV2CampaignServiceBriefsStageEmailConfigurationBriefID *string, lfxV2CampaignServiceBriefsStageEmailConfigurationBearerToken *string) (*lfxv2campaignservicebriefs.StageEmailConfigurationPayload, error) {
+	var err error
+	var body StageEmailConfigurationRequestBody
+	{
+		if lfxV2CampaignServiceBriefsStageEmailConfigurationBody == nil {
+			return nil, fmt.Errorf("missing required flag --body")
+		}
+		err = json.Unmarshal([]byte(*lfxV2CampaignServiceBriefsStageEmailConfigurationBody), &body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid JSON for body, \nerror: %s, \nexample of valid JSON:\n%s", err, "'{\n      \"config_version\": 889319542101893599\n   }'")
+		}
+		if body.ConfigVersion < 1 {
+			err = goa.MergeErrors(err, goa.InvalidRangeError("body.config_version", body.ConfigVersion, 1, true))
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	var projectID string
+	{
+		if lfxV2CampaignServiceBriefsStageEmailConfigurationProjectID == nil {
+			return nil, fmt.Errorf("missing required flag --project-id")
+		}
+		projectID = *lfxV2CampaignServiceBriefsStageEmailConfigurationProjectID
+	}
+	var briefID string
+	{
+		if lfxV2CampaignServiceBriefsStageEmailConfigurationBriefID == nil {
+			return nil, fmt.Errorf("missing required flag --brief-id")
+		}
+		briefID = *lfxV2CampaignServiceBriefsStageEmailConfigurationBriefID
+		err = goa.MergeErrors(err, goa.ValidateFormat("brief_id", briefID, goa.FormatUUID))
+		if err != nil {
+			return nil, err
+		}
+	}
+	var bearerToken *string
+	{
+		if lfxV2CampaignServiceBriefsStageEmailConfigurationBearerToken != nil {
+			bearerToken = lfxV2CampaignServiceBriefsStageEmailConfigurationBearerToken
+		}
+	}
+	v := &lfxv2campaignservicebriefs.StageEmailConfigurationPayload{
+		ConfigVersion: body.ConfigVersion,
+	}
+	v.ProjectID = projectID
+	v.BriefID = briefID
+	v.BearerToken = bearerToken
+
+	return v, nil
+}
