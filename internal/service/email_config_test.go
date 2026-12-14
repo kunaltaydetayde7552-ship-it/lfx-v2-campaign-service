@@ -993,3 +993,18 @@ func TestResolveEmailConfig_AnUnrelatedChosenIDDoesNotDropANamedList(t *testing.
 	assert.ElementsMatch(t, []string{"100", "101"}, out.Config.Audience.IncludeListIds, "the named list is kept beside the chosen one")
 	assert.Nil(t, question(out, fieldIncludeListIDs))
 }
+
+// TestResolveEmailConfig_AGoneSendListOfTheLastIssueIsAsked: "all subscribers" is the previous
+// issue's whole audience; inheriting only the lists that survive would drop the rest silently.
+func TestResolveEmailConfig_AGoneSendListOfTheLastIssueIsAsked(t *testing.T) {
+	h := newConfigHarness(t, model.DeliveryNewsletter)
+	h.explorer.issues["Acme"] = []audience.LastSentEmail{{EmailID: "src-1", IncludedLists: []audience.ListBrief{
+		{ListID: "100", Name: "Acme Newsletter"}, {ListID: "199", Name: "Acme Newsletter APAC", Missing: true}}}}
+	out := h.resolve(t, newsletterInput())
+	q := question(out, fieldIncludeListIDs)
+	require.NotNil(t, q)
+	assert.Contains(t, q.Question, "Acme Newsletter APAC")
+	require.Len(t, q.Candidates, 1)
+	assert.Equal(t, "100", q.Candidates[0].ID)
+	assert.Empty(t, out.Config.Audience.IncludeListIds, "never a narrower send without asking")
+}

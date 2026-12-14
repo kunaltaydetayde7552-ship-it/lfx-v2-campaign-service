@@ -374,6 +374,12 @@ func handleStageEmailDraft(ctx context.Context, _ *mcp.CallToolRequest, args Sta
 	}
 	pollStageJob(k, c, projectID, &out)
 	k.ok("job_status", out.JobStatus)
+	if out.Error != "" {
+		// A failed or reused job is not a staged draft: report it as a failure, with the details.
+		res := jsonResult(out)
+		res.IsError = true
+		return res, out, nil
+	}
 	return jsonResult(out), out, nil
 }
 
@@ -395,6 +401,12 @@ func pollStageJob(k *call, c *Clients, projectID string, out *StageEmailDraftOut
 					out.Warnings = append(out.Warnings, r.Warnings...)
 					if r.Error != nil {
 						out.Error = *r.Error
+					}
+					if r.Reused != nil && *r.Reused {
+						// The job handed back a draft another request created for this brief; the
+						// dispatcher never ran, so none of the approved configuration was applied.
+						out.Error = "the job reused a HubSpot draft that already existed for this brief, so this configuration was NOT applied to it. " +
+							"Check that draft in HubSpot; it holds whatever the other request wrote."
 					}
 				}
 				if job.Error != nil && out.Error == "" {

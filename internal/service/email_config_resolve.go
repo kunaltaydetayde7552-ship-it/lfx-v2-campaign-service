@@ -467,11 +467,25 @@ func (r *emailConfigResolver) resolveSubscribers(ctx context.Context) {
 		return
 	}
 	if issues, err := r.explorer.BrandNewsletters(ctx, r.projectID, r.brand, 1); err == nil && len(issues) > 0 && !issues[0].ListsUnavailable {
+		var surviving []audience.ListRow
+		var gone []string
 		for _, l := range issues[0].IncludedLists {
-			if l.ListID != "" && !l.Missing {
-				a.IncludeListIDs = append(a.IncludeListIDs, l.ListID)
-				a.IncludeListNames = append(a.IncludeListNames, l.Name)
+			if l.ListID != "" && !l.Missing && !l.Unresolved {
+				surviving = append(surviving, audience.ListRow{ListID: l.ListID, Name: l.Name, Size: l.Size})
+			} else {
+				gone = append(gone, firstNonEmpty(l.Name, l.ListID, "an unnamed list"))
 			}
+		}
+		if len(gone) > 0 {
+			// "All subscribers" is the previous issue's whole audience. Sending to the lists that
+			// survive would quietly drop the rest, so the gap is a question, not a narrower send.
+			r.ask(fieldIncludeListIDs, fmt.Sprintf("The previous %s issue was sent to lists that no longer exist in HubSpot (%s). Which lists should this issue go to?",
+				r.brand, strings.Join(gone, ", ")), true, listCandidates(surviving)...)
+			return
+		}
+		for _, l := range surviving {
+			a.IncludeListIDs = append(a.IncludeListIDs, l.ListID)
+			a.IncludeListNames = append(a.IncludeListNames, l.Name)
 		}
 		if len(a.IncludeListIDs) > 0 {
 			return

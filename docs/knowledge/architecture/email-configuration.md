@@ -65,7 +65,8 @@ with the same exact name (HubSpot allows it) are a question, never the first one
   event email without one skips dispatch's content rebuild, so its footer and preview text would
   not be applied.
 - **Audience**: `subscribers` (the brand's newest issue's send lists, else its newsletter lists by
-  name), `registrants` (the edition's `<edition> - Current Registrants` list, else its registration
+  name; when any of the previous issue's lists is gone from HubSpot, which lists to use is a
+  question rather than a narrower send), `registrants` (the edition's `<edition> - Current Registrants` list, else its registration
   list; an edition must carry a year), or `lists` (ids read back for names; a name must match one
   list). A newsletter defaults to subscribers.
 - **Mandatory suppressions**: every standard suppression list HubSpot has
@@ -122,6 +123,11 @@ partial selection). Then:
    Both writes run on a context the caller cannot cancel, so a disconnect mid-stage never strands
    the row as staged with no draft (validate names that case if a release still fails); if only the bookkeeping fails after the job exists, the job is still
    returned and never retried.
+
+A job can still reuse a draft another `create-campaigns` request made for the brief between stage's
+existing-draft check and the job's slot claim. The job result then says `reused`, and
+`stage_email_draft` reports it as a failure (the configuration was not applied). Refusing the reuse
+at the orchestrator's slot claim is #783.
 
 No A/B fields are in the configuration: a plain-words instruction rarely names a second subject.
 

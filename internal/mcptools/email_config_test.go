@@ -188,3 +188,23 @@ func TestValidateKeepsTheCountReason(t *testing.T) {
 	assert.Equal(t, "HubSpot did not report the list sizes", out.CountReason)
 	require.NotNil(t, out.CountEstimate)
 }
+
+// TestStageEmailDraftAReusedDraftIsAFailure: a job that reused another request's draft never ran
+// the dispatcher, so none of the approved configuration was applied.
+func TestStageEmailDraftAReusedDraftIsAFailure(t *testing.T) {
+	jobID := "0b8c4e0a-4444-4000-8000-000000000004"
+	f := newFakeService(t, map[string]http.HandlerFunc{
+		"POST " + cfgPath + "/stage": func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "configuration": configBody("staged", 6), "note": "draft"})
+		},
+		"GET /projects/tlf/jobs/" + jobID: func(w http.ResponseWriter, _ *http.Request) {
+			writeJSON(w, 200, map[string]any{"job_id": jobID, "status": "succeeded", "result": []any{map[string]any{
+				"platform": "hubspot", "ok": true, "hubspot_url": "https://app.hubspot.com/email/1/edit/777", "reused": true}}})
+		},
+	})
+	f.install(0)
+	res, out, err := handleStageEmailDraft(context.Background(), nil, StageEmailDraftArgs{ProjectID: "tlf", BriefID: cfgBrief, ConfigVersion: 5})
+	require.NoError(t, err)
+	assert.True(t, res.IsError)
+	assert.Contains(t, out.Error, "NOT applied")
+}
