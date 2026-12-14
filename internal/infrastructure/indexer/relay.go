@@ -52,6 +52,54 @@ type RawPublisher interface {
 	RequestWait() time.Duration
 }
 
+// StoredOnlyAcker is a publisher whose successful delivery may mean only that the message was
+// stored for the indexer, not that the indexer applied it. NATSPublisher implements it.
+type StoredOnlyAcker interface {
+	AckMeansStoredOnly() bool
+}
+
+// SpacedOutbox is an outbox that can space a resource's deliveries in its claim. postgres.OutboxRepo
+// implements it.
+type SpacedOutbox interface {
+	// DrainPendingIndexMessagesSpaced is DrainPendingIndexMessages, claiming a row only when no
+	// row for its resource was published within spacing, by any pod.
+	DrainPendingIndexMessagesSpaced(ctx context.Context, limit int, lease, spacing time.Duration, deliver func(context.Context, *model.OutboxMessage) error) (published, rejected int, err error)
+}
+
+// storedOnlySpacing is the least time between two stored-only deliveries for one resource. The
+// indexer's stream consumer NAKs a failed message and redelivers it with delays of 1, 2, 4 and
+// 8s (MaxDeliver 5), about 15s before processing time; 30s covers that window with room for
+// processing. It narrows the reorder window rather than closing it: a redelivery whose
+// processing runs past it can still land after the next row. Request/reply closes it.
+const storedOnlySpacing = 30 * time.Second
+
+// StaleIndexScanner lists pending outbox rows older than a threshold. postgres.OutboxRepo
+// implements it; the relay checks for it rather than widening OutboxReader, so a test outbox
+// needs nothing new.
+type StaleIndexScanner interface {
+	// StalePendingIndexMessages returns up to limit+1 pending rows queued more than olderThan
+	// ago, oldest first; limit <= 0 uses the outbox's default.
+	StalePendingIndexMessages(ctx context.Context, olderThan time.Duration, limit int) ([]model.StaleOutboxMessage, error)
+}
+
+// staleIndexAge is how long a row may stay pending before the stale scan reports it. A healthy
+// relay delivers a row within a pass or two (15s apart); ten minutes is past the backoff of
+// every retry up to the ninth (2^attempts seconds), so a row still pending is stuck, not slow.
+const staleIndexAge = 10 * time.Minute
+
+// staleScanInterval is how often the relay runs the stale scan: the cadence of the stuck
+// dispatch-claim sweep (internal/container), so the two diagnostics read alike.
+const staleScanInterval = 5 * time.Minute
+
+// staleScanTimeout bounds one stale scan, which runs on the relay's goroutine.
+const staleScanTimeout = 5 * time.Second
+
+// staleScanLimit bounds one scan; maxStaleDetailLogs bounds its per-row lines.
+const (
+	staleScanLimit     = 100
+	maxStaleDetailLogs = 10
+)
+
 // IndexRequester is a publisher that can deliver over request/reply with a caller-chosen wait
 // and sync flag. NATSPublisher implements it; the relay checks for it rather than widening
 // RawPublisher, so a publisher without request/reply needs nothing new.
@@ -85,12 +133,13 @@ const projectUIDFailureTTL = 30 * time.Second
 // index makes an empty pass nearly free.
 const relayInterval = 15 * time.Second
 
-// relayPassTimeout bounds one switch-off drain so a slow broker or database cannot wedge the
+// relayPassTimeout bounds one drain whose publisher waits no longer than a direct publish (a
+// Noop; before #776 also the legacy subject) so a slow broker or database cannot wedge the
 // goroutine. The postgres package mirrors it as relayPassBudget, the pass its floor lease
 // covers; change the two together.
 const relayPassTimeout = 30 * time.Second
 
-// relayLease is the switch-off claim lease, the postgres package's floor (leaseDuration).
+// relayLease is that drain's claim lease, the postgres package's floor (leaseDuration).
 const relayLease = 60 * time.Second
 
 // requestStartWindow is how long a request/reply pass keeps starting requests: the pass is one
@@ -104,8 +153,9 @@ const requestStartWindow = 70 * time.Second
 const relayLeaseMargin = 60 * time.Second
 
 // relaySizes sizes a pass and its claim lease for a request wait. A wait no longer than a
-// legacy publish's (the switch off, or no publisher) keeps the sizes the relay used before
-// request/reply; a request/reply wait grows both with it.
+// direct publish's (a Noop, or no publisher) keeps the sizes the relay used before
+// request/reply; a real wait grows both with it. Since #776 that includes the legacy subject,
+// whose ACK wait is RequestWait rather than the 3s flush bound.
 func relaySizes(wait time.Duration) (pass, lease time.Duration) {
 	if wait <= publishTimeout {
 		return relayPassTimeout, relayLease
@@ -150,6 +200,10 @@ type Relay struct {
 	// syncBudget bounds an X-Sync write from its start to its answer: constants.MaxIndexerSyncWait,
 	// a field so a test can shorten it.
 	syncBudget time.Duration
+
+	// lastStaleScan is when the stale scan last ran. Only the relay's own goroutine (drain)
+	// reads or writes it.
+	lastStaleScan time.Time
 }
 
 type cachedUID struct {
@@ -401,6 +455,9 @@ func (r *Relay) drain(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, r.passTimeout)
 	defer cancel()
 
+	// Before the token check: rows piling up behind an idle relay are stuck too.
+	r.maybeScanStale(ctx, time.Now())
+
 	// Without a service credential every message would be REJECTED by the indexer for an empty
 	// authorization header — but NATS would accept the publish, so the row would be retired as
 	// delivered and the recovery this table exists for would be permanently lost. Skip the pass
@@ -421,7 +478,7 @@ func (r *Relay) drain(parent context.Context) {
 	// what keeps a resource's messages in order), so a brief with a queued create+update+delete
 	// needs three passes. Waiting a full relayInterval between them would take 45s to drain a
 	// backlog that is ready NOW — the recovery this table exists for should not be that slow.
-	// Bounded by the pass budget on the context and by a pass that neither publishes nor
+	// A stored-only acknowledgement is spaced in the claim instead (see drainOnce). Bounded by the pass budget on the context and by a pass that neither publishes nor
 	// rejects anything.
 	// maxPasses bounds the loop. A pass is only supposed to repeat while it drains a backlog,
 	// but progress is what the outbox REPORTS — a bug that published without
@@ -457,6 +514,59 @@ func (r *Relay) drain(parent context.Context) {
 	r.prune(ctx, parent)
 }
 
+// maybeScanStale runs scanStaleIndexMessages when staleScanInterval has passed since the last run.
+func (r *Relay) maybeScanStale(ctx context.Context, now time.Time) {
+	if !r.lastStaleScan.IsZero() && now.Sub(r.lastStaleScan) < staleScanInterval {
+		return
+	}
+	r.lastStaleScan = now
+	scanner, ok := r.outbox.(StaleIndexScanner)
+	if !ok {
+		return
+	}
+	scanStaleIndexMessages(ctx, scanner, now)
+}
+
+// scanStaleIndexMessages reports outbox rows pending longer than staleIndexAge (#776). Before it,
+// a row the relay could not deliver (retried hourly for days, holding its resource's later rows
+// behind it) left no trace in this service's logs.
+//
+// REPORT-ONLY: the outbox's supersession and the relay repair what can be repaired. The SUMMARY
+// line is the one to alert on: a stable message, low cardinality, identical across replicas
+// (every replica scans), like the stuck dispatch-claim sweep. The per-row lines name the
+// resources, capped so a large backlog cannot bury the log.
+func scanStaleIndexMessages(parent context.Context, scanner StaleIndexScanner, now time.Time) {
+	ctx, cancel := context.WithTimeout(parent, staleScanTimeout)
+	defer cancel()
+	stale, err := scanner.StalePendingIndexMessages(ctx, staleIndexAge, staleScanLimit)
+	if err != nil {
+		if parent.Err() == nil {
+			slog.WarnContext(ctx, "could not scan the index outbox for stale rows", "error", err)
+		}
+		return
+	}
+	if len(stale) == 0 {
+		return
+	}
+	truncated := len(stale) > staleScanLimit
+	if truncated {
+		stale = stale[:staleScanLimit]
+	}
+	slog.WarnContext(ctx, "index outbox rows pending past the stale threshold",
+		"count", len(stale), "truncated", truncated, "threshold", staleIndexAge,
+		"oldest_age", now.Sub(stale[0].CreatedAt).Round(time.Second),
+		"reported", min(len(stale), maxStaleDetailLogs))
+	for i, m := range stale {
+		if i >= maxStaleDetailLogs {
+			break
+		}
+		slog.WarnContext(ctx, "index outbox row pending past the stale threshold",
+			"message_id", m.ID, "object_type", m.ObjectType, "object_id", m.ObjectID,
+			"attempts", m.Attempts, "age", now.Sub(m.CreatedAt).Round(time.Second),
+			"last_attempt_at", m.LastAttemptAt, "last_error", m.LastError)
+	}
+}
+
 // prune trims published history so the outbox cannot grow without bound: every brief and
 // campaign mutation writes a full JSONB payload, and nothing else ever deletes one.
 //
@@ -481,7 +591,7 @@ func (r *Relay) prune(ctx context.Context, parent context.Context) {
 // drainOnce runs a single claim-and-publish pass. The outbox claims and starts each delivery
 // under start; the delivery itself runs under pass, so a request started in time is waited out.
 func (r *Relay) drainOnce(pass, start context.Context) (published, rejected int, err error) {
-	return r.outbox.DrainPendingIndexMessages(start, 0, r.lease, func(_ context.Context, m *model.OutboxMessage) error {
+	deliver := func(_ context.Context, m *model.OutboxMessage) error {
 		payload, aerr := r.stamp(pass, m.Payload)
 		if aerr != nil {
 			// A row we cannot parse can never be published, and one whose project could not be
@@ -493,7 +603,17 @@ func (r *Relay) drainOnce(pass, start context.Context) (published, rejected int,
 			return rq.SendIndexRequestWithin(pass, m.ObjectType, m.ObjectID, payload, r.pub.RequestWait(), true)
 		}
 		return r.pub.PublishRaw(pass, m.ObjectType, m.ObjectID, payload)
-	})
+	}
+	// A publisher whose acknowledgement means only "stored" (the legacy subject, retired on
+	// JetStream's PubAck before the indexer applies it) has its rows spaced in the claim: a row
+	// is claimed only when nothing for its resource was published within storedOnlySpacing, by
+	// any pod (#776). Request/reply rows are retired only once applied and need no spacing.
+	if sp, ok := r.pub.(StoredOnlyAcker); ok && sp.AckMeansStoredOnly() {
+		if spaced, ok := r.outbox.(SpacedOutbox); ok {
+			return spaced.DrainPendingIndexMessagesSpaced(start, 0, r.lease, storedOnlySpacing, deliver)
+		}
+	}
+	return r.outbox.DrainPendingIndexMessages(start, 0, r.lease, deliver)
 }
 
 // requester returns the publisher as an IndexRequester when it delivers over request/reply,

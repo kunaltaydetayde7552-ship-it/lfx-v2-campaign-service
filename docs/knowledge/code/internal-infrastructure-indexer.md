@@ -141,7 +141,9 @@ EARLIER timestamp, so sorting by it can invert the committed order of two mutati
 
 Because a pass takes one row per resource, `drain` LOOPS while it makes progress (bounded by a
 pass cap and the pass deadline) — otherwise a queued create+update+delete would need three ticks
-and take 45s to drain a backlog that is ready immediately.
+and take 45s to drain a backlog that is ready immediately. Since #776 a publisher whose
+acknowledgement means only "stored" (the legacy subject) has its rows spaced in the claim
+instead (see below); the loop still runs and moves other resources along.
 
 **Campaign writes co-commit too.** Campaign creation is ASYNC — the dispatch runs on the
 orchestrator's root context, long after the request returned — so publishing with the JWT
@@ -201,14 +203,14 @@ this pod's predecessor died mid-publish.
   pod recoverable: its rows return to the pool instead of wedging their resource forever.
   The lease must exceed the pass budget PLUS the settle budget (5s), or a lease dies mid-publish
   and a peer republishes behind the pod still working. The relay sizes both from the publisher's
-  request wait (`relaySizes`). With the switch off the pass is 30s and the lease 60s, as before
-  request/reply (`relayPassTimeout`, `relayLease`; `leaseDuration` is the same 60s as the floor
-  `claimLease` applies, and `relayPassBudget` mirrors the 30s pass in the postgres package). With
-  it on, the pass is the wait plus 70s and the lease the pass plus 60s: 120s and 180s at the
-  default wait. The relay passes its lease to `DrainPendingIndexMessages`. The cost is recovery
-  latency: a crashed pod's rows, rows a pass claimed but had no budget left to start, and rows
-  whose request a shutdown abandoned, wait for the lease to expire (60s with the switch off,
-  180s with it on at the default wait).
+  request wait (`relaySizes`). A publisher that waits for nothing (a Noop) keeps a 30s pass and
+  a 60s lease, as before request/reply (`relayPassTimeout`, `relayLease`; `leaseDuration` is the
+  same 60s as the floor `claimLease` applies, and `relayPassBudget` mirrors the 30s pass in the
+  postgres package). A NATS publisher, on either subject since #776, gets the wait plus 70s and
+  the lease the pass plus 60s: 120s and 180s at the default wait. The relay passes its lease to
+  `DrainPendingIndexMessages`. The cost is recovery latency: a crashed pod's rows, rows a pass
+  claimed but had no budget left to start, and rows whose request a shutdown abandoned, wait for
+  the lease to expire (180s at the default wait).
 - **Both settle paths are guarded on still HOLDING the lease.** Retiring or stamping a failure on
   a row whose lease expired would race the peer that now legitimately owns it, or corrupt that
   peer's backoff accounting. The guard makes the write a no-op instead. Delivering twice is safe
@@ -232,8 +234,8 @@ this pod's predecessor died mid-publish.
 - **The ACK request is CONTEXT-AWARE** (`RequestWithContext`, not `Request`; the indexer's
   `types.SendIndexRequest` uses the same call). The duration-only form cannot be interrupted: at
   shutdown `Relay.Stop` returns after `relayStopTimeout` (250ms) while an in-flight request would
-  run its full wait (`publishTimeout`, 3s, on the legacy subject; `INDEXER_REQUEST_TIMEOUT`, 50s
-  by default, with request/reply on), overrunning the composed shutdown bound. (The publish no longer holds a claim transaction — see the three-transaction
+  run its full wait (`INDEXER_REQUEST_TIMEOUT`, 50s by default, on either subject since #776),
+  overrunning the composed shutdown bound. (The publish no longer holds a claim transaction — see the three-transaction
   drain above — so it can no longer block `pgxpool.Close` as well.) The deadline is a CHILD of the
   pass context, so whichever ends first wins. Verified live: cancellation ends the request in
   ~200ms.
@@ -256,6 +258,55 @@ this pod's predecessor died mid-publish.
   retired rows for messages the indexer had REFUSED — the same drop the outbox exists to prevent,
   but harder to see, because every row looked delivered. The request/reply subject's classified
   replies are below.
+- **On the legacy subject the reply is JetStream's PubAck, not the indexer's `OK` (#776).** The
+  deployed indexer reads `lfx.index.>` only through its `index-events` JetStream stream (durable
+  consumer, MaxDeliver 5); the core queue subscription that answered `OK` is a compatibility
+  helper it no longer starts. So a request on `lfx.index.<type>` is answered by the JetStream
+  server with `{"stream":"index-events","seq":N}`, and the literal-`OK` check read that as a
+  rejection: every legacy row stayed pending, was stored (and applied) again on every retry, at
+  most hourly, and held back every later row for its resource, deletes included. That is how
+  abandoned campaigns stayed listed in prod. `isIndexStreamPubAck` now counts a PubAck from the
+  `index-events` stream (`indexerconstants.StreamNameIndexEvents`) as delivered, which is what the
+  cutover note below already assumed. A PubAck from another stream, or one carrying an error (the
+  stream refused the message), is not. `TestPublishRaw_LegacySubjectAcceptsTheIndexStreamsPubAck`
+  runs it against an embedded JetStream server.
+- **A PubAck means stored, not applied, so legacy rows are spaced in the claim.** The indexer's
+  stream consumer applies messages on a worker pool with no per-object order, and NAKs and
+  redelivers a failed one with delays of 1, 2, 4 and 8s (MaxDeliver 5). A resource's next row
+  sent right behind the last could be applied first (a late `created` after its `deleted`
+  re-lists the resource). `NATSPublisher.AckMeansStoredOnly` is true on the legacy subject, and
+  `Relay.drainOnce` then claims through `OutboxRepo.DrainPendingIndexMessagesSpaced` with
+  `storedOnlySpacing` (30s): `drainClaimQuery` ($5) claims a row only when no row for its
+  resource was published within the spacing. The check is on the shared table (partial index
+  `idx_index_outbox_recent_published`), so it holds across replicas and after a pass that ran
+  long, not only within one pod's loop; `TestLivePublishSpacingHoldsAcrossReplicas` pins it with
+  two repos. That narrows the window; it does not close it. Two limits remain on the legacy
+  subject: a message the indexer fails five times is dropped there after its row was retired, and
+  a redelivery whose processing runs past 30s can still land after the next row. Request/reply
+  (`INDEXER_REQUEST_REPLY=true`) retires a row only once applied, is not spaced, and has neither
+  limit; it is the real fix.
+- **The legacy ACK wait is `INDEXER_REQUEST_TIMEOUT`, not 3s (#776).** An indexer answering
+  `lfx.index.*` on its core subscription replies only after indexing with `refresh=wait_for`,
+  under its `OPENSEARCH_TIMEOUT` (30s by default), so the old 3s wait could fail a slow success.
+  `WithAckTimeout` (wired in `newIndexPublisher` when the switch is off) applies
+  `INDEXER_REQUEST_TIMEOUT`, default 50s, with the same ceiling and warning as request/reply.
+  `RequestWait` reports it on both subjects, so the relay's pass and lease are sized from it
+  (`relaySizes`: 120s pass, 180s lease at the default). `publishTimeout` (3s) now bounds only the
+  direct `Publish` flush. A PubAck arrives in milliseconds, so the longer wait costs nothing when
+  JetStream answers.
+- **A wait that runs out is named: `model.ErrIndexAckTimeout`.** On either subject, a request
+  whose own wait ended with no reply wraps it (with the `context.DeadlineExceeded` cause), so the
+  row's `last_error` and the outbox's WARN say the indexer may have applied it. It is still a
+  plain retry with backoff, never a rejection. A context that ended first is not a timeout
+  (`ackTimedOut`), and on request/reply an X-Sync wait cut short stays
+  `ErrIndexDeliveryAbandoned`.
+- **An interrupted legacy request is abandoned, not failed.** A legacy request cut short by the
+  caller (the relay's shutdown) or by its connection closing may already be stored for the
+  indexer, so `PublishRaw` reports `model.ErrIndexDeliveryAbandoned`, as `sendIndexRequest` does.
+  The outbox keeps the row's lease (`recordAbandonedSQL`), so until it expires the row still
+  blocks its resource and supersession skips it: the resource's next row, a delete say, is not
+  sent ahead of a create that may still be applied. `TestPublishRaw_LegacyInterruptedRequestIsAbandoned`
+  pins it.
 - **Nor may a publisher that never FLUSHED.** `conn.Publish` only buffers, so `PublishRaw`
   returns the context error when the context has already ended rather than reporting a delivery
   it never confirmed. Checked FIRST — before the connection guard and the per-object lock —
@@ -283,6 +334,72 @@ this pod's predecessor died mid-publish.
 
 Publishes are also correct when they succeed, bounded so they cannot overrun shutdown, and
 serialized per resource so a late message cannot overwrite a newer one.
+
+## A stuck head no longer holds its resource (#776)
+
+The claim sends one row per resource per pass, oldest first, so a head row that keeps failing
+used to hold every later row for its resource forever. `OutboxRepo.supersedeStuck`
+(`supersedeQuery`, migration 000065) runs in its own short transaction just before each claim:
+
+- **When.** Only for a resource whose OLDEST pending row (not published, failed or superseded)
+  has failed delivery at least once (`attempts > 0`) and which has a newer pending row. A head
+  never tried is not stuck, so the normal path still delivers every action in order.
+- **What.** Every pending row older than the newest one, middle rows included, gets
+  `superseded_at` and `superseded_by` (the newest row's id) and loses its lease. The newest row
+  is then claimable in the same pass. `published_at` stays NULL (nothing was delivered) and
+  `failed_at` is never touched. Only the relay's claim runs it: an X-Sync wait claims once per
+  row on every 200ms poll, so a row it waits on behind a stuck head is unblocked by the relay's
+  next pass instead.
+- **Why it is safe.** Every payload is a full snapshot (`created`/`updated` carry the whole
+  document; `deleted` is terminal), and the indexer writes the document with a bulk `index`
+  (full overwrite by `object_ref`) and accepts an `updated` or `deleted` for an object whose
+  `created` it never saw (`GenerateTransactionBody` builds each action independently). Sending
+  only the newest row reaches the state the whole sequence would. The one difference is the
+  indexer's per-action event (`lfx.campaign.created`): a superseded `created` never emits one.
+  No consumer of those events exists in this service.
+- **Bounded.** It starts from pending rows that have been tried (partial index
+  `idx_index_outbox_attempted_pending`, normally a handful), keeps those that head their resource
+  and have a newer pending row, and takes at most `supersedeBatch` (100) resources per pass. An
+  untried backlog costs nothing; a larger stuck set is worked through over later passes.
+- **Leases and concurrency.** A row under a live lease is in flight, or abandoned with a lease
+  that outlasts the indexer's timeout; it is never superseded and keeps blocking its successor.
+  The REPLACEMENT row is locked together with the rows it replaces, all with `SKIP LOCKED`, and
+  must still be pending when locked. So while one pod moves rows onto a replacement, no other
+  pod can supersede that replacement onto a newer row until the first commits. Nothing waits, so
+  two pods never deadlock. `TestLiveConcurrentSupersessionKeepsTheSyncFlagOnARowThatIsSent`
+  holds one pod's transaction open while a second pod runs.
+- **X-Sync.** `IndexMessageStates` follows the actual `superseded_by` links (a recursive CTE, at
+  most 32 hops) to the row at the end of the chain and reports its state; a link to a pruned row
+  reads as published. A row of the same resource that is not on the chain never answers for it.
+  A superseded row's `sync_requested` moves to its replacement in the same statement as the
+  supersession (the `inherited` CTE), and never onto a row that is already superseded.
+- **Prune.** Superseded rows are delivered history: `pruneQuery` removes them after the
+  retention window, through their own partial index.
+- **Signal.** Each superseded row logs one WARN, `index message superseded by a newer message for
+  the same resource`, with `message_id`, `superseded_by`, `object_type`, `object_id`, `attempts`
+  and `last_error`.
+- **Rollback.** A binary that predates 000065 would resend a superseded row's stale document. The
+  chart's `Recreate` strategy keeps one from running beside this release on deploy, and the down
+  migration stamps `published_at = superseded_at` before dropping the columns. An image-only
+  rollback that keeps the schema needs that UPDATE run by hand, as for failed rows.
+
+On deploy, prod's stuck rows clear without a manual step: a stuck `created` with a `deleted`
+behind it is superseded on the first relay pass and the delete is sent, and a lone stuck row is
+acknowledged by its next retry now that the PubAck counts.
+
+## Failures and stuck rows are logged (#776)
+
+- **Every retried failure.** `settle`'s default branch (a failure with no verdict: no reply, no
+  responder, transient) logs `index message delivery failed; it stays pending and retries after a
+  backoff` with `message_id`, `object_type`, `object_id`, `attempts` (after this failure),
+  `ack_timeout` and `error`, once per settle that this pod's write applied. It logged nothing
+  before, so a row retried hourly for days left no trace.
+- **Stale rows.** Every `staleScanInterval` (5 min, the stuck-claim sweep's cadence) the relay
+  runs `OutboxRepo.StalePendingIndexMessages` for rows pending longer than `staleIndexAge` (10
+  min), before its token check, so an idle relay's backlog shows too. It logs one summary,
+  `index outbox rows pending past the stale threshold` (`count`, `truncated`, `threshold`,
+  `oldest_age`), the line to alert on, then up to 10 `index outbox row pending past the stale
+  threshold` lines naming each row. Report-only.
 
 ## Request/reply delivery (GH-2024), behind `INDEXER_REQUEST_REPLY`
 
@@ -341,14 +458,16 @@ Any other value keeps the legacy subject, wait and reply handling.
   no pod resends the row, or lets the resource's next row through, until the indexer has given
   up on the first attempt (indexer contract, "Ordering": wait for one reply before sending the
   resource's next request). `TestLiveAbandonedRequestKeepsItsLease` pins it.
-- **No reconnect buffer.** With the switch on, `NewNATSPublisher` dials with
+- **No reconnect buffer, on either subject.** `NewNATSPublisher` dials with
   `nats.ReconnectBufSize(-1)`. nats.go otherwise buffers a request sent while the connection is
   down and flushes it on reconnect; the request's timeout removes only the reply waiter, so the
   indexer could receive it after its row was retried and the resource's next row applied.
   Unbuffered, the request fails at once with `nats.ErrReconnectBufExceeded`, which the helper
   reports as `Retry`. The access-check lookups share the connection and also fail at once while
-  it reconnects. `TestPublishRaw_RequestReplyIsNeverDeliveredAfterAReconnect` pins it. The
-  switch-off connection keeps the default buffer.
+  it reconnects. `TestPublishRaw_RequestReplyIsNeverDeliveredAfterAReconnect` pins it. Since
+  #776 the legacy subject drops the buffer too: a buffered legacy request could be stored after
+  its row was superseded and its successor sent, putting a deleted resource back in search.
+  `TestPublishRaw_LegacyIsNeverDeliveredAfterAReconnect` pins it.
 - **Rollout.** Turn the switch on in an environment only after the first indexer release that
   answers `lfx.indexer.index.*` is live there, with `INDEXER_REQUEST_TIMEOUT` set past that
   indexer's timeout, and only after this service's rollout has finished (a pod from the

@@ -86,6 +86,16 @@ func NewOutboxRepo(db *Pool) *OutboxRepo { return &OutboxRepo{db: db} }
 // answer is to drop them so the resource's later rows proceed. Both predicates hold whether or
 // not request/reply is switched on, so every pod of one release agrees on what a failed row is.
 //
+// SUPERSEDED rows (superseded_at set, see supersedeQuery) are skipped by both as well: a newer
+// row for the same resource carries their content, so they no longer block it.
+//
+// $5 is the PUBLISH SPACING, NULL for none: a row is claimable only when no row for its resource
+// was published within it. A legacy-subject row is retired on JetStream's PubAck, before the
+// indexer applies it, and the indexer's stream consumer applies messages concurrently and
+// redelivers a failed one, so a resource's next row sent right behind it could be applied first
+// (#776). The spacing lives in the shared table, not in one relay's loop, so it holds across
+// replicas and across a pass that ran long. See DrainPendingIndexMessagesSpaced.
+//
 // $4 narrows the claim to the given ids, for an X-Sync request sending its own rows (see
 // DeliverIndexMessagesByID); the relay passes NULL. It is a filter on the SAME query, not a
 // second one, so both senders agree on eligibility and on the predecessor rule: an X-Sync row
@@ -95,6 +105,7 @@ const drainClaimQuery = `WITH claimable AS (
 	FROM index_outbox o
 	WHERE o.published_at IS NULL
 	  AND o.failed_at IS NULL
+	  AND o.superseded_at IS NULL
 	  AND ($4::bigint[] IS NULL OR o.id = ANY($4::bigint[]))
 	  AND (o.leased_until IS NULL OR o.leased_until < clock_timestamp())
 	  AND (
@@ -108,9 +119,20 @@ const drainClaimQuery = `WITH claimable AS (
 	      SELECT 1 FROM index_outbox p
 	      WHERE p.published_at IS NULL
 	        AND p.failed_at IS NULL
+	        AND p.superseded_at IS NULL
 	        AND p.object_type = o.object_type
 	        AND p.object_id = o.object_id
 	        AND p.id < o.id
+	  )
+	  AND (
+	      $5::interval IS NULL
+	      OR NOT EXISTS (
+	          SELECT 1 FROM index_outbox q
+	          WHERE q.published_at IS NOT NULL
+	            AND q.object_type = o.object_type
+	            AND q.object_id = o.object_id
+	            AND q.published_at > clock_timestamp() - $5::interval
+	      )
 	  )
 	ORDER BY o.id ASC
 	LIMIT $1
@@ -122,6 +144,188 @@ SET leased_until = clock_timestamp() + ($2::text)::interval,
 FROM claimable c
 WHERE o.id = c.id
 RETURNING o.id, o.object_type, o.object_id, o.payload, o.attempts, o.sync_requested, o.leased_until`
+
+// supersedeQuery retires the pending rows that a newer pending row for the same resource makes
+// redundant, so a head row that keeps failing cannot hold its resource's later rows forever
+// (#776).
+//
+// The per-resource order in drainClaimQuery is right while the head row is merely in flight, and
+// wrong once it is stuck: a `created` that the indexer applies but never acknowledges in time is
+// retried hourly for ever, and the `deleted` queued behind it is never sent, so the Query
+// Service keeps listing a resource that no longer exists. Collapsing is safe because every
+// payload is a full snapshot (created/updated carry the whole document, deleted is terminal) and
+// the indexer overwrites the document by object id, accepting an `updated` or `deleted` for an
+// object whose `created` it never saw. Sending only the newest row therefore reaches the state
+// the whole sequence would.
+//
+// The rule, per (object_type, object_id) among rows that are pending (not published, failed or
+// already superseded):
+//
+//   - it applies only when the OLDEST pending row has failed delivery at least once
+//     (attempts > 0). A head that has never been tried is not stuck, and the normal path keeps
+//     delivering every action in order, so the indexer's per-action events are unchanged.
+//   - every pending row older than the NEWEST one is superseded by it (superseded_by), the
+//     middle rows included: they are older snapshots of the same resource.
+//   - a row under a live lease is never superseded: it is in flight (or abandoned, with a lease
+//     that outlasts the indexer's own timeout), and the predecessor rule keeps blocking on it
+//     exactly as before. It is superseded on a later pass once its lease is gone.
+//   - failed rows are never touched (never clear or reinterpret failed_at), and published_at
+//     stays NULL: a superseded row was not delivered, and saying so is what the column is for.
+//
+// It runs in its own short transaction just before the relay's claim (see claimBatch; never
+// before an X-Sync claim), so the newest row is claimable in the same pass.
+//
+// BOUNDED: it starts from pending rows that have been tried (attempts > 0, a partial index in
+// migration 000065, so a healthy backlog of untried rows costs nothing), keeps those that are
+// their resource's head and have a newer pending row, and takes at most supersedeBatch of them
+// in id order. A larger set of stuck resources is worked through over later passes.
+//
+// CONCURRENCY: the REPLACEMENT row is locked along with the rows it replaces, all with SKIP
+// LOCKED, and the replacement must still be pending when locked. So while one pod moves rows
+// (and their sync_requested) onto a replacement, no other pod can supersede that replacement
+// onto a newer row; it takes it on a later pass, after the commit, flag included. SKIP LOCKED
+// never waits, so two pods running it at once neither deadlock nor block each other. The lease
+// and pending predicates are re-checked on the locked row versions, so a row a peer leased or
+// superseded between the scan and the lock is left alone.
+//
+// sync_requested moves in the SAME statement as the supersession (the inherited CTE), onto a
+// row this statement holds locked and that is not superseded, so an X-Sync request's sync is
+// never left on a row that will not be sent.
+const supersedeQuery = `WITH heads AS (
+	SELECT h.object_type, h.object_id
+	FROM index_outbox h
+	WHERE h.published_at IS NULL
+	  AND h.failed_at IS NULL
+	  AND h.superseded_at IS NULL
+	  AND h.attempts > 0
+	  AND NOT EXISTS (
+	      SELECT 1 FROM index_outbox p
+	      WHERE p.published_at IS NULL
+	        AND p.failed_at IS NULL
+	        AND p.superseded_at IS NULL
+	        AND p.object_type = h.object_type
+	        AND p.object_id = h.object_id
+	        AND p.id < h.id
+	  )
+	  AND EXISTS (
+	      SELECT 1 FROM index_outbox n
+	      WHERE n.published_at IS NULL
+	        AND n.failed_at IS NULL
+	        AND n.superseded_at IS NULL
+	        AND n.object_type = h.object_type
+	        AND n.object_id = h.object_id
+	        AND n.id > h.id
+	  )
+	ORDER BY h.id
+	LIMIT $1
+),
+stuck AS (
+	SELECT hd.object_type, hd.object_id, nw.id AS newest_id
+	FROM heads hd
+	CROSS JOIN LATERAL (
+		SELECT n.id FROM index_outbox n
+		WHERE n.published_at IS NULL
+		  AND n.failed_at IS NULL
+		  AND n.superseded_at IS NULL
+		  AND n.object_type = hd.object_type
+		  AND n.object_id = hd.object_id
+		ORDER BY n.id DESC
+		LIMIT 1
+	) nw
+),
+replacement AS (
+	SELECT n.id
+	FROM index_outbox n
+	JOIN stuck s ON n.id = s.newest_id
+	WHERE n.published_at IS NULL
+	  AND n.failed_at IS NULL
+	  AND n.superseded_at IS NULL
+	ORDER BY n.id
+	FOR UPDATE OF n SKIP LOCKED
+),
+doomed AS (
+	SELECT o.id, s.newest_id
+	FROM index_outbox o
+	JOIN stuck s ON s.object_type = o.object_type AND s.object_id = o.object_id
+	JOIN replacement r ON r.id = s.newest_id
+	WHERE o.id < s.newest_id
+	  AND o.published_at IS NULL
+	  AND o.failed_at IS NULL
+	  AND o.superseded_at IS NULL
+	  AND (o.leased_until IS NULL OR o.leased_until < clock_timestamp())
+	ORDER BY o.id
+	FOR UPDATE OF o SKIP LOCKED
+),
+moved AS (
+	UPDATE index_outbox o
+	SET superseded_at = clock_timestamp(),
+	    superseded_by = d.newest_id,
+	    leased_until  = NULL,
+	    leased_by     = NULL
+	FROM doomed d
+	WHERE o.id = d.id
+	RETURNING o.id, o.object_type, o.object_id, o.attempts, COALESCE(o.last_error, '') AS last_error,
+	          o.sync_requested, d.newest_id
+),
+inherited AS (
+	UPDATE index_outbox n
+	SET sync_requested = true
+	WHERE n.id IN (SELECT m.newest_id FROM moved m WHERE m.sync_requested)
+	  AND n.sync_requested = false
+	  AND n.superseded_at IS NULL
+	RETURNING n.id
+)
+SELECT id, object_type, object_id, attempts, last_error, sync_requested, newest_id FROM moved`
+
+// supersedeBatch bounds how many stuck resources one supersede pass takes.
+const supersedeBatch = 100
+
+// supersededRow is one row supersedeQuery retired.
+type supersededRow struct {
+	id, newestID  int64
+	objectType    string
+	objectID      string
+	attempts      int
+	lastError     string
+	syncRequested bool
+}
+
+// supersedeStuck runs supersedeQuery in its own short transaction and logs every row it retired.
+func (r *OutboxRepo) supersedeStuck(ctx context.Context) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("supersede stuck index messages: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, supersedeQuery, supersedeBatch)
+	if err != nil {
+		return fmt.Errorf("supersede stuck index messages: %w", err)
+	}
+	var retired []supersededRow
+	for rows.Next() {
+		var row supersededRow
+		if serr := rows.Scan(&row.id, &row.objectType, &row.objectID, &row.attempts, &row.lastError, &row.syncRequested, &row.newestID); serr != nil {
+			rows.Close()
+			return fmt.Errorf("scan superseded index message: %w", serr)
+		}
+		retired = append(retired, row)
+	}
+	rows.Close()
+	if rerr := rows.Err(); rerr != nil {
+		return fmt.Errorf("iterate superseded index messages: %w", rerr)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("supersede stuck index messages: commit: %w", err)
+	}
+	for _, row := range retired {
+		// One line per retired row, so the resource and the failure that stuck it are on record.
+		slog.WarnContext(ctx, "index message superseded by a newer message for the same resource",
+			"message_id", row.id, "superseded_by", row.newestID,
+			"object_type", row.objectType, "object_id", row.objectID,
+			"attempts", row.attempts, "last_error", row.lastError)
+	}
+	return nil
+}
 
 // Backoff bounds, inlined into drainClaimQuery. A failed row waits 2^attempts seconds before it
 // is eligible again, capped so a long-failing message still retries roughly hourly rather than
@@ -215,11 +419,23 @@ func (r *OutboxRepo) DrainPendingIndexMessages(
 	lease time.Duration,
 	deliver func(context.Context, *model.OutboxMessage) error,
 ) (published, rejected int, err error) {
+	return r.DrainPendingIndexMessagesSpaced(ctx, limit, lease, 0, deliver)
+}
+
+// DrainPendingIndexMessagesSpaced is DrainPendingIndexMessages with a publish spacing: a row is
+// claimed only when no row for its resource was published within spacing (zero for none), so a
+// resource's deliveries are at least spacing apart across every pod (see drainClaimQuery).
+func (r *OutboxRepo) DrainPendingIndexMessagesSpaced(
+	ctx context.Context,
+	limit int,
+	lease, spacing time.Duration,
+	deliver func(context.Context, *model.OutboxMessage) error,
+) (published, rejected int, err error) {
 	if limit <= 0 {
 		limit = defaultOutboxBatch
 	}
 	// PHASE 1 — claim. A SHORT transaction: stamp the lease, commit, release the connection.
-	claimed, err := r.claimBatch(ctx, limit, claimLease(lease), nil)
+	claimed, err := r.claimBatch(ctx, limit, claimLease(lease), spacing, nil)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -248,7 +464,7 @@ func (r *OutboxRepo) DeliverIndexMessagesByID(
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	rows, err := r.claimBatch(ctx, len(ids), claimLease(lease), ids)
+	rows, err := r.claimBatch(ctx, len(ids), claimLease(lease), 0, ids)
 	if err != nil {
 		return 0, err
 	}
@@ -318,7 +534,20 @@ type claimedRow struct {
 
 // claimBatch runs the claim in one short transaction and commits before returning, so no pool
 // connection is held across the publish that follows. A nil ids claims from the whole table.
-func (r *OutboxRepo) claimBatch(ctx context.Context, limit int, lease time.Duration, ids []int64) ([]claimedRow, error) {
+func (r *OutboxRepo) claimBatch(ctx context.Context, limit int, lease, spacing time.Duration, ids []int64) ([]claimedRow, error) {
+	// Retire stuck heads first, so the row that replaces them is claimable in this same claim.
+	// Its own short transaction: a failure here is logged and the claim goes ahead exactly as it
+	// did before supersession existed, rather than stopping every delivery.
+	//
+	// The relay's claim only (ids == nil). An X-Sync wait claims once per row on every 200ms poll,
+	// and running the table-wide supersede there would multiply it by every in-flight request; a
+	// row an X-Sync request waits on behind a stuck head is unblocked by the relay's next pass.
+	if ids == nil {
+		if serr := r.supersedeStuck(ctx); serr != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "could not supersede stuck index messages (the claim goes ahead)", "error", serr)
+		}
+	}
+
 	owner := leaseOwner()
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -328,7 +557,12 @@ func (r *OutboxRepo) claimBatch(ctx context.Context, limit int, lease time.Durat
 
 	// See drainClaimQuery for the properties this claim holds at once: exclusivity via the
 	// lease, per-resource ordering, and backoff so a poison row cannot starve the batch.
-	rows, qerr := tx.Query(ctx, drainClaimQuery, limit, lease.String(), owner, ids)
+	var spacingArg *string
+	if spacing > 0 {
+		s := spacing.String()
+		spacingArg = &s
+	}
+	rows, qerr := tx.Query(ctx, drainClaimQuery, limit, lease.String(), owner, ids, spacingArg)
 	if qerr != nil {
 		return nil, fmt.Errorf("claim pending index messages: %w", qerr)
 	}
@@ -371,6 +605,10 @@ func (r *OutboxRepo) settle(ctx context.Context, c claimedRow, deliverErr error)
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 
+	// retried reports whether this settle recorded a plain failure: the row stays pending and is
+	// retried after its backoff.
+	var retried bool
+
 	tx, err := r.db.Begin(settleCtx)
 	if err != nil {
 		return false, fmt.Errorf("settle index message %d: begin tx: %w", c.msg.ID, err)
@@ -398,7 +636,8 @@ func (r *OutboxRepo) settle(ctx context.Context, c claimedRow, deliverErr error)
 			return false, fmt.Errorf("release unsent index message %d: %w", c.msg.ID, rerr)
 		}
 	default:
-		if rerr := recordFailureTx(settleCtx, tx, c.msg.ID, deliverErr.Error(), c.owner); rerr != nil {
+		var rerr error
+		if retried, rerr = recordFailureTx(settleCtx, tx, c.msg.ID, deliverErr.Error(), c.owner); rerr != nil {
 			return false, fmt.Errorf("record index message %d failure: %w", c.msg.ID, rerr)
 		}
 	}
@@ -406,6 +645,9 @@ func (r *OutboxRepo) settle(ctx context.Context, c claimedRow, deliverErr error)
 		// A genuinely published message stays PENDING and republishes next pass. Safe: the
 		// indexer overwrites by object id, so a duplicate is a no-op.
 		return false, fmt.Errorf("settle index message %d: commit: %w", c.msg.ID, cerr)
+	}
+	if retried {
+		logDeliveryFailure(ctx, c.msg, deliverErr)
 	}
 	if failed {
 		// The one signal for a failed row: there is no metric, so alerting keys on this line.
@@ -466,11 +708,27 @@ const recordFailureSQL = `UPDATE index_outbox
 	  AND leased_by = $3
 	  AND leased_until > clock_timestamp()`
 
-func recordFailureTx(ctx context.Context, tx pgx.Tx, id int64, cause, leaseOwner string) error {
-	_, err := tx.Exec(ctx,
+func recordFailureTx(ctx context.Context, tx pgx.Tx, id int64, cause, leaseOwner string) (bool, error) {
+	tag, err := tx.Exec(ctx,
 		recordFailureSQL,
 		id, truncateErr(cause), leaseOwner)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// logDeliveryFailure reports a delivery that failed without a verdict from the indexer (no
+// reply in time, no responder, a transient error, a stamp that could not be built). The row
+// stays pending and is retried after its backoff. Before #776 this branch logged nothing, so a
+// row retried hourly for days left no trace in this service's logs. attempts is the count after
+// this failure. ack_timeout separates "the indexer may have applied it but did not answer in
+// time" (model.ErrIndexAckTimeout) from every other failure, so the two can be alerted on apart.
+func logDeliveryFailure(ctx context.Context, msg *model.OutboxMessage, deliverErr error) {
+	slog.WarnContext(ctx, "index message delivery failed; it stays pending and retries after a backoff",
+		"message_id", msg.ID, "object_type", msg.ObjectType, "object_id", msg.ObjectID,
+		"attempts", msg.Attempts+1, "ack_timeout", errors.Is(deliverErr, model.ErrIndexAckTimeout),
+		"error", truncateErr(deliverErr.Error()))
 }
 
 // recordAbandonedSQL records a request this pod stopped waiting for (a shutdown cancelled it)
@@ -564,11 +822,19 @@ const prunePassLimit = 5000
 // indexer has been down for a month" from "this message is obsolete", and guessing wrong loses
 // data permanently. Unbounded growth from a deliberately disabled indexer is handled at the
 // SOURCE instead (see Container.newIndexPayload) rather than by deleting undelivered work.
+//
+// SUPERSEDED rows are delivered history too: the row that replaced them carries their content.
+// They are pruned on the same window, through their own partial index (migration 000065).
 const pruneQuery = `DELETE FROM index_outbox WHERE id IN (
-	SELECT id FROM index_outbox
-	WHERE published_at IS NOT NULL AND published_at < now() - $1::interval
-	ORDER BY id
-	LIMIT $2
+	(SELECT id FROM index_outbox
+	 WHERE published_at IS NOT NULL AND published_at < now() - $1::interval
+	 ORDER BY id
+	 LIMIT $2)
+	UNION ALL
+	(SELECT id FROM index_outbox
+	 WHERE superseded_at IS NOT NULL AND superseded_at < now() - $1::interval
+	 ORDER BY id
+	 LIMIT $2)
 )`
 
 // PrunePublishedIndexMessages deletes PUBLISHED rows older than outboxRetention. Pending rows
@@ -597,10 +863,83 @@ func (r *OutboxRepo) PrunePublishedIndexMessages(ctx context.Context, olderThan 
 	return tag.RowsAffected(), nil
 }
 
+// stalePendingQuery lists pending rows queued more than $1 ago, oldest first. Failed and
+// superseded rows are settled, so they are not stale. It reads limit+1 rows so the caller can
+// tell "exactly limit" from "at least limit".
+const stalePendingQuery = `SELECT id, object_type, object_id, attempts, COALESCE(last_error, ''), created_at, last_attempt_at
+	FROM index_outbox
+	WHERE published_at IS NULL
+	  AND failed_at IS NULL
+	  AND superseded_at IS NULL
+	  AND created_at < now() - $1::interval
+	ORDER BY id
+	LIMIT $2`
+
+// DefaultStaleIndexMessageLimit bounds one stale-row scan.
+const DefaultStaleIndexMessageLimit = 100
+
+// StalePendingIndexMessages returns up to limit+1 pending rows queued more than olderThan ago
+// (limit <= 0 uses DefaultStaleIndexMessageLimit). More than limit rows means the true count is
+// larger. Read-only: it reports, the relay and supersedeQuery repair.
+func (r *OutboxRepo) StalePendingIndexMessages(ctx context.Context, olderThan time.Duration, limit int) ([]model.StaleOutboxMessage, error) {
+	if limit <= 0 {
+		limit = DefaultStaleIndexMessageLimit
+	}
+	rows, err := r.db.Query(ctx, stalePendingQuery, olderThan.String(), limit+1)
+	if err != nil {
+		return nil, fmt.Errorf("scan stale index messages: %w", err)
+	}
+	defer rows.Close()
+	var out []model.StaleOutboxMessage
+	for rows.Next() {
+		var m model.StaleOutboxMessage
+		if serr := rows.Scan(&m.ID, &m.ObjectType, &m.ObjectID, &m.Attempts, &m.LastError, &m.CreatedAt, &m.LastAttemptAt); serr != nil {
+			return nil, fmt.Errorf("scan stale index message: %w", serr)
+		}
+		out = append(out, m)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, fmt.Errorf("iterate stale index messages: %w", rerr)
+	}
+	return out, nil
+}
+
 // indexMessageStatesSQL reads where rows stand. Pending is the default, so a row that is neither
 // published nor failed needs no third state column.
-const indexMessageStatesSQL = `SELECT id, published_at IS NOT NULL, failed_at IS NOT NULL
-	FROM index_outbox WHERE id = ANY($1::bigint[])`
+//
+// A SUPERSEDED row stands where the row that replaced it stands: that row carries its content,
+// so an X-Sync request waiting on the older row is answered when the newer one is published or
+// failed. The lookup follows the actual superseded_by links (chain), so a row of the same
+// resource that is not on the chain (one that committed late and failed, say) never answers for
+// it. A hop to a row that is gone ends at a pruned row, which was published, since the prune
+// removes only published and superseded rows and a superseded row's link is followed first. A
+// chain longer than maxSupersedeHops, or a superseded row with no link, reads as pending.
+const indexMessageStatesSQL = `WITH RECURSIVE chain AS (
+	SELECT o.id AS start_id, o.id AS cur, 0 AS depth
+	FROM index_outbox o
+	WHERE o.id = ANY($1::bigint[])
+	UNION ALL
+	SELECT c.start_id, n.superseded_by, c.depth + 1
+	FROM chain c
+	JOIN index_outbox n ON n.id = c.cur
+	WHERE n.superseded_at IS NOT NULL
+	  AND n.superseded_by IS NOT NULL
+	  AND c.depth < ` + maxSupersedeHopsSQL + `
+),
+last AS (
+	SELECT DISTINCT ON (start_id) start_id, cur
+	FROM chain
+	ORDER BY start_id, depth DESC
+)
+SELECT l.start_id,
+	CASE WHEN r.id IS NULL THEN true ELSE r.superseded_at IS NULL AND r.published_at IS NOT NULL END,
+	CASE WHEN r.id IS NULL THEN false ELSE r.superseded_at IS NULL AND r.failed_at IS NOT NULL END
+FROM last l
+LEFT JOIN index_outbox r ON r.id = l.cur`
+
+// maxSupersedeHopsSQL bounds the superseded_by chain indexMessageStatesSQL follows. Each hop is a
+// supersession of a stuck resource, so a real chain is a handful of hops.
+const maxSupersedeHopsSQL = "32"
 
 // IndexMessageStates reports where each of ids stands. An id with no row is absent from the
 // result: within an X-Sync wait that means its transaction rolled back, because published rows
