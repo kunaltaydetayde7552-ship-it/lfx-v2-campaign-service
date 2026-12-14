@@ -466,7 +466,14 @@ func (r *emailConfigResolver) resolveSubscribers(ctx context.Context) {
 	if r.useStatedListIDs(ctx) {
 		return
 	}
-	if issues, err := r.explorer.BrandNewsletters(ctx, r.projectID, r.brand, 1); err == nil && len(issues) > 0 && !issues[0].ListsUnavailable {
+	issues, ierr := r.explorer.BrandNewsletters(ctx, r.projectID, r.brand, 1)
+	if ierr == nil && len(issues) > 0 && issues[0].ListsUnavailable {
+		// The previous issue exists but its recipients could not be read. Falling back to a name
+		// search would turn a failed read into a different audience, so it is a question.
+		r.ask(fieldIncludeListIDs, fmt.Sprintf("The previous %s issue's send lists could not be read from HubSpot just now. Resolve again to retry, or name the lists this issue should go to.", r.brand), true)
+		return
+	}
+	if ierr == nil && len(issues) > 0 {
 		var surviving []audience.ListRow
 		var gone []string
 		for _, l := range issues[0].IncludedLists {
@@ -615,6 +622,14 @@ func (r *emailConfigResolver) resolveSuppressions(ctx context.Context) error {
 		eventName = strings.TrimSpace(r.details.EventName)
 	}
 	// The brand is passed so its own opt-out list is offered among the extra exclusions.
+	// The mandatory set comes from the strict read (a failed search is an error, never a missing
+	// list); the lenient read only supplies the optional brand and event lists offered as extras.
+	standard, serr := r.explorer.StrictStandardSuppressions(ctx, r.projectID)
+	if serr != nil {
+		slog.WarnContext(ctx, "email configuration could not read the standard suppression lists", "error", safeErrSummary(serr))
+		return &briefs.ConnServiceUnavailableError{Code: "503",
+			Message: "the standard suppression lists could not all be read from HubSpot, so the configuration cannot be resolved; retry"}
+	}
 	rows, _, err := r.explorer.SuppressionLists(ctx, r.projectID, r.brand, eventName, "")
 	if err != nil {
 		// Fatal, unlike the other reads: a configuration resolved without its mandatory
@@ -624,7 +639,7 @@ func (r *emailConfigResolver) resolveSuppressions(ctx context.Context) error {
 			Message: "the standard suppression lists could not be read from HubSpot, so the configuration cannot be resolved; retry"}
 	}
 	var optional []audience.SuppressionRow
-	for _, row := range rows {
+	for _, row := range append(append([]audience.SuppressionRow{}, standard...), nonStandard(rows)...) {
 		switch {
 		case row.Category == audience.SuppressionCategoryStandard && row.ListID != "":
 			a.MandatorySuppressionListIDs = append(a.MandatorySuppressionListIDs, row.ListID)
@@ -794,6 +809,17 @@ func (r *emailConfigResolver) describe(ctx context.Context, ids []string) (names
 		names[i] = firstNonEmpty(name, id)
 	}
 	return names, unknown
+}
+
+// nonStandard drops the lenient read's standard rows: the strict read supplies those.
+func nonStandard(rows []audience.SuppressionRow) []audience.SuppressionRow {
+	var out []audience.SuppressionRow
+	for _, row := range rows {
+		if row.Category != audience.SuppressionCategoryStandard {
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 // exactNameMatches returns every row whose name equals name, ignoring case and surrounding space.

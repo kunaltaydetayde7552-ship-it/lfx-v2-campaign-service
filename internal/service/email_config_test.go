@@ -111,6 +111,21 @@ type fakeConfigExplorer struct {
 	qa           *audience.QaOutcome
 	// brands records the brandShort each SuppressionLists call was given.
 	brandsAsked []string
+	// strictErr makes the strict standard-suppression read fail, as a failed HubSpot search does.
+	strictErr error
+}
+
+func (f *fakeConfigExplorer) StrictStandardSuppressions(context.Context, string) ([]audience.SuppressionRow, error) {
+	if f.strictErr != nil {
+		return nil, f.strictErr
+	}
+	var out []audience.SuppressionRow
+	for _, row := range f.suppressions {
+		if row.Category == audience.SuppressionCategoryStandard {
+			out = append(out, row)
+		}
+	}
+	return out, f.suppressErr
 }
 
 func (f *fakeConfigExplorer) SearchLists(_ context.Context, _ string, q string) ([]audience.ListRow, error) {
@@ -1007,4 +1022,36 @@ func TestResolveEmailConfig_AGoneSendListOfTheLastIssueIsAsked(t *testing.T) {
 	require.Len(t, q.Candidates, 1)
 	assert.Equal(t, "100", q.Candidates[0].ID)
 	assert.Empty(t, out.Config.Audience.IncludeListIds, "never a narrower send without asking")
+}
+
+// TestEmailConfig_AFailedStandardSearchIsNeverAMissingList: the lenient read turns a failed search
+// into a row with no id, which would drop a mandatory list from the set or the staleness check.
+// The strict read makes it an error: resolve refuses and stage refuses before any write.
+func TestEmailConfig_AFailedStandardSearchIsNeverAMissingList(t *testing.T) {
+	h := newConfigHarness(t, model.DeliveryNewsletter)
+	approved := h.approved(t)
+	h.explorer.strictErr = errors.New("429 on one standard term")
+
+	var conflict *briefs.ConflictError
+	require.ErrorAs(t, h.stage(t, approved.Version), &conflict)
+	assert.Contains(t, conflict.Message, "could not all be read")
+	assert.Empty(t, h.audiences.attached)
+
+	_, err := h.svc.ResolveEmailConfiguration(context.Background(), &briefs.ResolveEmailConfigurationPayload{
+		ProjectID: cfgProject, BriefID: cfgBrief, Input: &briefs.EmailConfigurationInput{}})
+	var unavailable *briefs.ConnServiceUnavailableError
+	require.ErrorAs(t, err, &unavailable)
+}
+
+// TestResolveEmailConfig_UnreadablePreviousIssueListsAreAsked: a failed read of the previous
+// issue's recipients must not become a name search that picks a different audience.
+func TestResolveEmailConfig_UnreadablePreviousIssueListsAreAsked(t *testing.T) {
+	h := newConfigHarness(t, model.DeliveryNewsletter)
+	h.explorer.issues["Acme"] = []audience.LastSentEmail{{EmailID: "src-1", ListsUnavailable: true}}
+	h.explorer.searches["Acme newsletter"] = []audience.ListRow{{ListID: "100", Name: "Acme Newsletter"}}
+	out := h.resolve(t, newsletterInput())
+	q := question(out, fieldIncludeListIDs)
+	require.NotNil(t, q)
+	assert.Contains(t, q.Question, "could not be read")
+	assert.Empty(t, out.Config.Audience.IncludeListIds, "never the name-search fallback")
 }

@@ -37,7 +37,9 @@ invent questions, list names, list ids or defaults, and never decide on the oper
    `candidates`, offer them verbatim and send back the chosen `id` in the field the question
    names. Ask a `required: false` question once; if the operator answers "none" to the
    extra-exclusions question, send `audience.extra_exclusions_confirmed: true`. Send each
-   answer with `resolve_email_configuration` again; earlier answers are kept. To withdraw an
+   answer with `resolve_email_configuration` again; earlier answers are kept. A list field such
+   as `audience.include_list_ids` is replaced whole by each answer, and several questions can
+   name it, so always send every id chosen so far for that field, not only the newest one. To withdraw an
    earlier answer, name its field in `clear` (for example `audience.include_list_names`);
    sending it empty does not withdraw it.
 5. **Copy.** When `copy.subject` or `copy.body_html` is missing, call `generate_email_copy`

@@ -137,7 +137,7 @@ func (s *BriefService) ValidateEmailConfiguration(ctx context.Context, p *briefs
 			eventName = strings.TrimSpace(d.EventName)
 		}
 	}
-	if msg := emailConfigMandatoryGap(ctx, explorer, p.ProjectID, eventName, a.MandatorySuppressionListIDs); msg != "" {
+	if msg := emailConfigMandatoryGap(ctx, explorer, p.ProjectID, a.MandatorySuppressionListIDs); msg != "" {
 		block("%s", msg)
 	}
 	if msg := emailConfigPortalMismatch(ctx, client, c.Config.PortalID); msg != "" {
@@ -257,14 +257,7 @@ func (s *BriefService) StageEmailConfiguration(ctx context.Context, p *briefs.St
 		return nil, &briefs.ConflictError{Code: "409", Message: msg}
 	}
 	_, explorer, _ := s.emailConfigDeps()
-	brief, _ := briefRepo.GetBrief(ctx, p.ProjectID, p.BriefID)
-	eventName := ""
-	if brief != nil && brief.DeliveryType != model.DeliveryNewsletter {
-		if d, derr := decodeEmailCopyEventDetails(brief.EventDetails); derr == nil {
-			eventName = strings.TrimSpace(d.EventName)
-		}
-	}
-	if msg := emailConfigMandatoryGap(ctx, explorer, p.ProjectID, eventName, c.Config.Audience.MandatorySuppressionListIDs); msg != "" {
+	if msg := emailConfigMandatoryGap(ctx, explorer, p.ProjectID, c.Config.Audience.MandatorySuppressionListIDs); msg != "" {
 		return nil, &briefs.ConflictError{Code: "409", Message: msg + " Validate and approve it again after resolving."}
 	}
 
@@ -379,13 +372,15 @@ func emailConfigExistingDraft(ctx context.Context, campaigns domain.CampaignRepo
 
 // emailConfigMandatoryGap names the standard suppression lists HubSpot now has that the stored
 // mandatory set lacks, or why it could not tell. Empty when the stored set covers today's.
-func emailConfigMandatoryGap(ctx context.Context, explorer EmailConfigExplorer, projectID, eventName string, mandatory []string) string {
+func emailConfigMandatoryGap(ctx context.Context, explorer EmailConfigExplorer, projectID string, mandatory []string) string {
 	if explorer == nil {
 		return "The standard suppression lists cannot be checked in this deployment."
 	}
-	rows, _, err := explorer.SuppressionLists(ctx, projectID, "", eventName, "")
+	// The strict read: a failed search is an error here, never a list that silently drops out of
+	// the comparison.
+	rows, err := explorer.StrictStandardSuppressions(ctx, projectID)
 	if err != nil {
-		return "The standard suppression lists could not be read from HubSpot; retry."
+		return "The standard suppression lists could not all be read from HubSpot; retry."
 	}
 	var stale []string
 	for _, row := range rows {

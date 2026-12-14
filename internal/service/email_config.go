@@ -35,6 +35,10 @@ type EmailConfigExplorer interface {
 	PreviewCount(ctx context.Context, projectID string, listIDs []string) (audience.PreviewCount, error)
 	DescribeLists(ctx context.Context, projectID string, listIDs []string) ([]audience.ListDescription, error)
 	RunQA(ctx context.Context, projectID, listRef, eventName, stage string, targetsEU, targetsCA bool, sendSuppressionIDs []string) (*audience.QaOutcome, error)
+	// StrictStandardSuppressions is the mandatory set's read: a failed search is an error, and an
+	// empty ListID means the term was searched and not found. The dispatch explorer has it; the
+	// audience builder's lenient SuppressionLists does not make that distinction.
+	StrictStandardSuppressions(ctx context.Context, projectID string) ([]audience.SuppressionRow, error)
 }
 
 // EmailConfigAttacher records a brief's audience from existing lists -- the audience builder's
@@ -58,10 +62,14 @@ type EmailConfigAudiences interface {
 func (s *AudienceExploreService) EmailConfigExplorer() EmailConfigExplorer {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.explorer == nil {
+	// The explorer must also offer the strict standard-suppression read; one that does not cannot
+	// back the email configuration, which then answers 503 rather than read the mandatory set
+	// leniently.
+	e, ok := s.explorer.(EmailConfigExplorer)
+	if s.explorer == nil || !ok {
 		return nil // a nil interface, not an interface holding a nil explorer
 	}
-	return s.explorer
+	return e
 }
 
 // SetEmailConfigBackend late-binds the email configuration's collaborators, from the one place

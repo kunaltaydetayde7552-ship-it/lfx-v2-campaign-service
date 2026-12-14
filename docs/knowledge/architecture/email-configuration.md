@@ -65,12 +65,14 @@ with the same exact name (HubSpot allows it) are a question, never the first one
   event email without one skips dispatch's content rebuild, so its footer and preview text would
   not be applied.
 - **Audience**: `subscribers` (the brand's newest issue's send lists, else its newsletter lists by
-  name; when any of the previous issue's lists is gone from HubSpot, which lists to use is a
-  question rather than a narrower send), `registrants` (the edition's `<edition> - Current Registrants` list, else its registration
+  name; when any of the previous issue's lists is gone from HubSpot, or they cannot be read, which
+  lists to use is a question rather than a narrower or different send), `registrants` (the edition's `<edition> - Current Registrants` list, else its registration
   list; an edition must carry a year), or `lists` (ids read back for names; a name must match one
   list). A newsletter defaults to subscribers.
 - **Mandatory suppressions**: every standard suppression list HubSpot has
-  (`audience.StandardSuppressionTerms`), **server-set on every resolve**. No input type has a field
+  (`audience.StandardSuppressionTerms`), **server-set on every resolve**, read with the strict
+  lookup the write path uses (`AudienceExplorer.StrictStandardSuppressions`): a failed search is
+  an error, never a list that silently drops out. Validate and stage re-check with the same read. No input type has a field
   for them, so no caller can supply or shrink them. A standard term with no list is a named
   warning. If the standard lists cannot be read at all, resolve fails and stores nothing.
 - **Current registrants**: excluded by default for an event email before the event (stage not
