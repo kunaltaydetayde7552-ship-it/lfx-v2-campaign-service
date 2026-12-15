@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -76,6 +77,12 @@ func EvaluateGoogleMonitor(rows []model.AccountCampaignMetrics, days int, curren
 			out = append(out, fetchFailedRow(m))
 			continue
 		}
+		// A deliberately paused campaign is not delivering.  It must remain visible, but
+		// neither a zero pacing value nor a paused action item is useful to an operator.
+		if strings.EqualFold(m.Status, googleStatusPaused) {
+			out = append(out, unknownPacingRow(m))
+			continue
+		}
 
 		// No daily budget means no plan to pace against, so there is no percentage to report.
 		// This port used to fall through to pacingPct = 0 here, which the ladder reads as
@@ -88,8 +95,8 @@ func EvaluateGoogleMonitor(rows []model.AccountCampaignMetrics, days int, curren
 		// googleActionItems still fires (a zero budget is a placeholder in every currency), and
 		// says the accurate thing — that the budget is a placeholder — at HIGH rather than
 		// burying it in a pacing complaint at MED.
-		expectedSpend := m.BudgetDay * float64(days)
-		if expectedSpend <= 0 {
+		expectedSpend, paceable := googleExpectedSpend(m, days, time.Now().UTC())
+		if !paceable {
 			row := unknownPacingRow(m)
 			out = append(out, row)
 			items = append(items, googleActionItems(row.Metrics, 0, row.PacingLabel, days, currency)...)
@@ -110,6 +117,36 @@ func EvaluateGoogleMonitor(rows []model.AccountCampaignMetrics, days int, curren
 	}
 	sortByPriority(items)
 	return out, items
+}
+
+// googleExpectedSpend returns the expected daily-budget spend in the requested window.
+// Google reports a window total, so the expectation must cover only the days on which the
+// campaign was actually running, rather than blindly multiplying by the requested window.
+// Dates are inclusive (the platform's campaign dates are calendar days).
+func googleExpectedSpend(m model.AccountCampaignMetrics, days int, now time.Time) (float64, bool) {
+	if m.BudgetDay <= 0 || days <= 0 {
+		return 0, false
+	}
+	windowEnd := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	windowStart := windowEnd.AddDate(0, 0, -(days - 1))
+	start := parseMonitorDate(m.StartDate)
+	if !start.IsZero() && start.After(windowEnd) {
+		return 0, false
+	}
+	if !start.IsZero() && start.After(windowStart) {
+		windowStart = start
+	}
+	end := parseMonitorDate(m.EndDate)
+	if !end.IsZero() && end.Before(windowStart) {
+		return 0, false
+	}
+	if !end.IsZero() && end.Before(windowEnd) {
+		windowEnd = end
+	}
+	if windowEnd.Before(windowStart) {
+		return 0, false
+	}
+	return m.BudgetDay * float64(int(windowEnd.Sub(windowStart).Hours()/24)+1), true
 }
 
 // googleStatusLimited/Enabled/Paused/Draft are Google Ads' own run-state literals as

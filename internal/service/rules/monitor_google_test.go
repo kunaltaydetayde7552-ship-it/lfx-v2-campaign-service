@@ -6,6 +6,7 @@ package rules
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxfoundation/lfx-v2-campaign-service/internal/domain/model"
 )
@@ -315,7 +316,29 @@ func TestEvaluateGoogleMonitor_PausedUnservedCampaign(t *testing.T) {
 	if len(rows) != 1 || rows[0].PacingPct != 0 {
 		t.Fatalf("rows = %+v, want the one campaign at 0%% pacing", rows)
 	}
-	if len(items) != 1 || items[0].Priority != model.MonitorPriorityMed || !strings.Contains(items[0].Issue, "paused") {
-		t.Errorf("items = %+v, want only the MED paused item", items)
+	if !rows[0].Metrics.PacingUnknown || len(items) != 0 {
+		t.Errorf("rows = %+v, items = %+v; want unknown pacing and no action item", rows, items)
+	}
+}
+
+func TestGoogleExpectedSpendClipsCampaignDates(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	m := model.AccountCampaignMetrics{BudgetDay: 79, StartDate: "2026-12-11"}
+	got, ok := googleExpectedSpend(m, 30, now)
+	if !ok || got != 395 { // Dec 11 through Dec 15, inclusive.
+		t.Fatalf("expected spend = %v, %v; want 395, true", got, ok)
+	}
+	m.EndDate = "2026-12-12"
+	got, ok = googleExpectedSpend(m, 30, now)
+	if !ok || got != 158 {
+		t.Fatalf("ended expected spend = %v, %v; want 158, true", got, ok)
+	}
+}
+
+func TestGoogleExpectedSpendUnknownForFutureCampaign(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	got, ok := googleExpectedSpend(model.AccountCampaignMetrics{BudgetDay: 79, StartDate: "2026-12-16"}, 30, now)
+	if ok || got != 0 {
+		t.Fatalf("future expected spend = %v, %v; want 0, false", got, ok)
 	}
 }
