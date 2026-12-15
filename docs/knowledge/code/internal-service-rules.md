@@ -321,6 +321,20 @@ An earlier version listed only the provisioning states, which produced all three
 `paused` and `pending` raised underspending, while `active` — the one status where delivery is
 unambiguously expected — raised nothing.
 
+### Google account-monitor flight and pause handling (#789)
+
+`EvaluateGoogleMonitor` keeps a Google campaign whose platform status is `paused` visible, but
+marks its pacing as `PacingUnknown` and emits no pacing or paused action item. A deliberate pause
+means that zero delivery is expected; treating the row as a zero-spend active campaign would
+create a false underspending signal. This is specific to the account-monitor read path and does
+not remove the separate status rules used by the other platform monitors.
+
+For a paceable Google row, `googleExpectedSpend` intersects the requested inclusive calendar-day
+window with the campaign's optional `StartDate` and `EndDate` before multiplying by `BudgetDay`.
+An unknown or non-overlapping flight, a non-positive daily budget, or an invalid window produces
+unknown pacing rather than a fabricated zero-day expectation. This keeps spend measured for the
+window comparable with the expectation for only the days on which the campaign could have run.
+
 ## HubSpot email monitor rules (`monitor_hubspot.go`, LFXV2-2665)
 
 `EvaluateHubSpotMonitor(emails)` returns `[]model.AccountMonitorActionItem`, HIGH first via the
